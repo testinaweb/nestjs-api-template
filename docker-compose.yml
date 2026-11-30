@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: pgvector/pgvector:0.8.1-pg18
+    image: pgvector/pgvector:0.8.2-pg18
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
@@ -17,7 +17,7 @@ services:
       retries: 10
 
   valkey:
-    image: valkey/valkey:9.1-alpine3.23
+    image: valkey/valkey:9.2-alpine3.24
     ports:
       - '6379:6379'
     healthcheck:
@@ -40,6 +40,27 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+
+  # Same image as `api`, different command: services/worker has no HTTP server, so its
+  # liveness is the heartbeat file checked by tasks/healthcheck (use the same command
+  # as the ECS task definition's `healthCheck`).
+  worker:
+    profiles: ['app']
+    build: .
+    command: ['node', 'dist/services/worker/src/main']
+    env_file: .env
+    environment:
+      POSTGRES_CONFIG: '{"host":"postgres","port":5432,"username":"app","password":"app","database":"app","ssl":false}'
+      VALKEY_CONFIG: '{"host":"valkey","port":6379}'
+    healthcheck:
+      test: ['CMD', 'node', 'dist/tasks/healthcheck/main']
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      api:
+        condition: service_started
 
 volumes:
   pgdata:

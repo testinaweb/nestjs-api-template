@@ -47,7 +47,7 @@ describe('Health (e2e)', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       status: 'ok',
-      checks: { database: 'up', valkey: 'up' },
+      checks: { database: 'up', databaseReader: 'up', valkey: 'up' },
     });
   });
 

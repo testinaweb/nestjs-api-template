@@ -1,13 +1,30 @@
 name: CD
 
-# Builds and pushes the Docker image to ECR on every push to main. Does not run
-# tests — CI (ci.yml) already gates every PR before it can reach main.
+# Push to `develop` deploys staging, push to `main` deploys production:
+#   CI (ci.yml, reused) → build & push the image to ECR → roll every ECS service onto it.
+#
+# Nothing secret and almost nothing else lives in GitHub:
+# - GitHub Environment *variables* (not secrets), per environment (`staging`,
+#   `production`): AWS_ROLE_ARN and AWS_REGION — the two values needed before AWS can
+#   be reached at all.
+# - Everything else is read from SSM Parameter Store at deploy time, as one JSON blob
+#   at /${ENVIRONMENT}/deploy (same convention as the app's own config):
+#     {"ecrRepository": "<account>.dkr.ecr.<region>.amazonaws.com/<repo>",
+#      "cluster": "<ecs-cluster>",
+#      "services": ["<api-service>", "<worker-service>"]}
+#   An empty/missing "services" list builds and pushes the image without deploying.
+# - Credentials: GitHub OIDC → AWS_ROLE_ARN. Make the role trust only
+#   `repo:<owner>/<repo>:environment:<env>` so only this workflow, in that environment
+#   (i.e. only that branch), can assume it. See README "CI / CD".
+#
+# Migrations run when the API container starts (Dockerfile CMD), so they must keep
+# working with the code still running: expand-only (add, never drop what it uses).
 on:
   push:
     branches: [main, develop]
 
 permissions:
-  id-token: write # required for OIDC auth to AWS, no long-lived AWS keys needed
+  id-token: write # OIDC auth to AWS, no long-lived AWS keys
   contents: read
 
 concurrency:
@@ -15,58 +32,74 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-push:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
     runs-on: ubuntu-24.04-arm
     environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+    env:
+      ENVIRONMENT: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Resolve environment config
+      - name: Check environment variables
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
-          echo "AWS_REGION=eu-west-1" >> "$GITHUB_ENV"
-
-          if [[ "${{ github.ref_name }}" == "main" ]]; then
-            echo "ENVIRONMENT=production" >> "$GITHUB_ENV"
-            echo "AWS_ROLE_ARN=arn:aws:iam::210987654321:role/GithubActionsBackendRole" >> "$GITHUB_ENV"
-            echo "DOCKER_REGISTRY=210987654321.dkr.ecr.eu-west-1.amazonaws.com/backend" >> "$GITHUB_ENV"
-            echo "CLUSTER_NAME=ProductionCluster" >> "$GITHUB_ENV"
-            echo "SERVICE_NAME=PLACEHOLDER" >> "$GITHUB_ENV"
-          else
-            echo "ENVIRONMENT=staging" >> "$GITHUB_ENV"
-            echo "AWS_ROLE_ARN=arn:aws:iam::123456789012:role/GithubActionsBackendRole" >> "$GITHUB_ENV"
-            echo "DOCKER_REGISTRY=123456789012.dkr.ecr.eu-west-1.amazonaws.com/backend" >> "$GITHUB_ENV"
-            echo "CLUSTER_NAME=StagingCluster" >> "$GITHUB_ENV"
-            echo "SERVICE_NAME=PLACEHOLDER" >> "$GITHUB_ENV"
+          missing=()
+          [[ -n "$AWS_ROLE_ARN" ]] || missing+=(AWS_ROLE_ARN)
+          [[ -n "$AWS_REGION" ]] || missing+=(AWS_REGION)
+          if (( ${#missing[@]} )); then
+            echo "::error::Set ${missing[*]} as variables of the '$ENVIRONMENT' GitHub Environment"
+            exit 1
           fi
-
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Read deploy config from SSM
+        run: |
+          config="$(aws ssm get-parameter --name "/${ENVIRONMENT}/deploy" \
+            --with-decryption --query Parameter.Value --output text)"
+          repository="$(jq -er '.ecrRepository' <<<"$config")"
+          {
+            echo "ECR_REPOSITORY=$repository"
+            echo "ECS_CLUSTER=$(jq -r '.cluster // empty' <<<"$config")"
+            echo "ECS_SERVICES=$(jq -r '(.services // []) | join(" ")' <<<"$config")"
+          } >> "$GITHUB_ENV"
 
       - name: Login to Amazon ECR
-        id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Upload Docker image to ECR
+      - name: Build and push the image
         env:
           REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          IMAGE_TAG="${REPO_NAME}-${ENVIRONMENT}-$(date +"%Y%m%d%H%M")"
-          IMAGE_TAG_LATEST="${REPO_NAME}-${ENVIRONMENT}-latest"
+          tag="${REPO_NAME}-${ENVIRONMENT}-$(date +"%Y%m%d%H%M")"
           docker build \
             --build-arg GIT_SHA="${{ github.sha }}" \
-            -t $DOCKER_REGISTRY:$IMAGE_TAG \
-            -t $DOCKER_REGISTRY:$IMAGE_TAG_LATEST .
+            --build-arg ENVIRONMENT="${ENVIRONMENT}" \
+            -t "$ECR_REPOSITORY:$tag" \
+            -t "$ECR_REPOSITORY:${REPO_NAME}-${ENVIRONMENT}-latest" .
+          docker push --all-tags "$ECR_REPOSITORY"
+          echo "IMAGE=$ECR_REPOSITORY:$tag" >> "$GITHUB_ENV"
 
-          docker push "$DOCKER_REGISTRY:$IMAGE_TAG"
-          docker push "$DOCKER_REGISTRY:$IMAGE_TAG_LATEST"
-
-      # - name: Deploy to AWS ECS
-      #   run: |
-      #     aws ecs update-service --cluster $CLUSTER_NAME \
-      #     --service $SERVICE_NAME \
-      #     --force-new-deployment --region $AWS_REGION
+      - name: Deploy to ECS
+        run: |
+          if [[ -z "$ECS_SERVICES" ]]; then
+            echo "::notice::No services in /${ENVIRONMENT}/deploy — image pushed, nothing deployed"
+            exit 0
+          fi
+          if [[ -z "$ECS_CLUSTER" ]]; then
+            echo "::error::/${ENVIRONMENT}/deploy lists services but no cluster"
+            exit 1
+          fi
+          # shellcheck disable=SC2086 # ECS_SERVICES is a space-separated list
+          .github/scripts/deploy-ecs.sh "$ECS_CLUSTER" "$IMAGE" $ECS_SERVICES

@@ -54,6 +54,21 @@ describe('ValkeyModule client factory', () => {
     );
   });
 
+  it('closes the connection on application shutdown', async () => {
+    const client = valkeyFactory()(
+      makeConfig({ host: 'localhost', port: 6379 }),
+    ) as { quit: jest.Mock; onApplicationShutdown: () => Promise<void> };
+    await client.onApplicationShutdown();
+    expect(client.quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('never gives up retrying a command (required by BullMQ workers)', () => {
+    valkeyFactory()(makeConfig({ host: 'localhost', port: 6379 }));
+    expect(redisConstructor).toHaveBeenCalledWith(
+      expect.objectContaining({ maxRetriesPerRequest: null }),
+    );
+  });
+
   it('defaults TLS off when the config omits the flag', () => {
     valkeyFactory()(makeConfig({ host: 'localhost', port: 6379 }));
     expect(redisConstructor).toHaveBeenCalledWith(

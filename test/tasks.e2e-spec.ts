@@ -27,10 +27,22 @@ describe('Tasks (e2e)', () => {
     await app.close();
   });
 
-  it('GET /tasks returns a list', async () => {
+  it('GET /tasks returns the first page by default', async () => {
     const res = await request(httpServer(app)).get('/tasks');
     expect(res.status).toBe(200);
-    expect(Array.isArray(res.body)).toBe(true);
+    expect(res.body).toMatchObject({ page: 1, pageSize: 20 });
+    expect(Array.isArray((res.body as { items: unknown }).items)).toBe(true);
+  });
+
+  it('GET /tasks honours page and pageSize', async () => {
+    const res = await request(httpServer(app)).get('/tasks?page=2&pageSize=5');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ page: 2, pageSize: 5 });
+  });
+
+  it('GET /tasks rejects a page size above the maximum', async () => {
+    const res = await request(httpServer(app)).get('/tasks?pageSize=101');
+    expect(res.status).toBe(400);
   });
 
   it('GET /tasks/:id returns 404 for an unknown id', async () => {

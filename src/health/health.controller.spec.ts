@@ -14,12 +14,21 @@ describe('HealthController', () => {
     getOrThrow: jest.fn((key: string) => values[key]),
   } as unknown as ConfigService;
 
+  /** Reader runner whose query resolves; override with `reader` to make it fail. */
+  function readerRunner(query = jest.fn().mockResolvedValue([])) {
+    return { query, release: jest.fn().mockResolvedValue(undefined) };
+  }
+
   function makeController(
     dataSource: Partial<DataSource>,
     valkey: Partial<Redis>,
+    reader = readerRunner(),
   ): HealthController {
     return new HealthController(
-      dataSource as DataSource,
+      {
+        createQueryRunner: jest.fn().mockReturnValue(reader),
+        ...dataSource,
+      } as unknown as DataSource,
       config,
       valkey as Redis,
     );
@@ -59,7 +68,7 @@ describe('HealthController', () => {
     const res = makeRes();
     await expect(controller.ready(res)).resolves.toEqual({
       status: 'ok',
-      checks: { database: 'up', valkey: 'up' },
+      checks: { database: 'up', databaseReader: 'up', valkey: 'up' },
     });
     expect(res.statusCode).toBe(HttpStatus.OK);
   });
@@ -72,9 +81,27 @@ describe('HealthController', () => {
     const res = makeRes();
     await expect(controller.ready(res)).resolves.toEqual({
       status: 'degraded',
-      checks: { database: 'down', valkey: 'up' },
+      checks: { database: 'down', databaseReader: 'up', valkey: 'up' },
     });
     expect(res.statusCode).toBe(HttpStatus.SERVICE_UNAVAILABLE);
+  });
+
+  it('ready() reports the read replica separately from the writer', async () => {
+    const reader = readerRunner(
+      jest.fn().mockRejectedValue(new Error('replica down')),
+    );
+    const controller = makeController(
+      { query: jest.fn().mockResolvedValue([]) },
+      { ping: jest.fn().mockResolvedValue('PONG') },
+      reader,
+    );
+    const res = makeRes();
+    await expect(controller.ready(res)).resolves.toEqual({
+      status: 'degraded',
+      checks: { database: 'up', databaseReader: 'down', valkey: 'up' },
+    });
+    expect(res.statusCode).toBe(HttpStatus.SERVICE_UNAVAILABLE);
+    expect(reader.release).toHaveBeenCalled();
   });
 
   it('ready() reports a non-PONG valkey reply as down', async () => {
@@ -85,7 +112,7 @@ describe('HealthController', () => {
     const res = makeRes();
     await expect(controller.ready(res)).resolves.toEqual({
       status: 'degraded',
-      checks: { database: 'up', valkey: 'down' },
+      checks: { database: 'up', databaseReader: 'up', valkey: 'down' },
     });
     expect(res.statusCode).toBe(HttpStatus.SERVICE_UNAVAILABLE);
   });
@@ -104,7 +131,7 @@ describe('HealthController', () => {
       await jest.advanceTimersByTimeAsync(1_000);
       await expect(pending).resolves.toEqual({
         status: 'degraded',
-        checks: { database: 'down', valkey: 'up' },
+        checks: { database: 'down', databaseReader: 'up', valkey: 'up' },
       });
       expect(res.statusCode).toBe(HttpStatus.SERVICE_UNAVAILABLE);
     } finally {

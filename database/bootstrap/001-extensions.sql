@@ -1,5 +1,9 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS vector;
+-- After an image / RDS minor upgrade the extension's shared library is newer than its
+-- catalog entry; bring the catalog up to the installed default. No-op when current.
+ALTER EXTENSION pgcrypto UPDATE;
+ALTER EXTENSION vector UPDATE;
 
 -- ULID according to the spec: https://github.com/ulid/spec
 -- generate_ulid() => 1GND65M56YS10B35V121ZS4D4

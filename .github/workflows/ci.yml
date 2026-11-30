@@ -1,7 +1,13 @@
 name: CI
 
+# Lint, types, build, unit and e2e tests on every PR. cd.yml reuses it (workflow_call)
+# before deploying, so nothing reaches an environment untested.
 on:
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -9,7 +15,7 @@ jobs:
 
     services:
       postgres:
-        image: pgvector/pgvector:0.8.1-pg18
+        image: pgvector/pgvector:0.8.2-pg18
         env:
           POSTGRES_USER: app
           POSTGRES_PASSWORD: app
@@ -23,7 +29,7 @@ jobs:
           --health-retries 10
 
       valkey:
-        image: valkey/valkey:9.1-alpine3.23
+        image: valkey/valkey:9.2-alpine3.24
         ports:
           - 6379:6379
         options: >-
@@ -42,11 +48,11 @@ jobs:
       SWAGGER_ENABLED: 'false'
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Write .env

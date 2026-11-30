@@ -11,6 +11,15 @@ updates:
       types:
         patterns:
           - '@types/*'
+    ignore:
+      # TS 7 is blocked until ts-jest, typescript-eslint and @nestjs/swagger accept it
+      # (see README "Known issues"). Remove once their peer ranges include ^7.
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # @types/node's major must match the Node runtime (.nvmrc / volta / Dockerfile);
+      # bump them together by hand.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
     open-pull-requests-limit: 10
 
   - package-ecosystem: github-actions

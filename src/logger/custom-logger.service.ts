@@ -80,7 +80,6 @@ export class CustomLogger extends ConsoleLogger {
       return this.formatJsonMessage(message, formattedLogLevel, contextMessage);
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     const output = this.stringifyMessage(message, logLevel);
     const requestIdMessage = this.formatRequestId();
     if (this.isColorAllowed()) {

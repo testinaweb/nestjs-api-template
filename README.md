@@ -11,9 +11,10 @@ convention every new service or cronjob must follow.
 
 ## Stack
 
-- Node 24, TypeScript 6, NestJS 11 (monorepo mode)
-- PostgreSQL (`pgvector/pgvector` image) + TypeORM (`synchronize: false`, migrations only)
-- Valkey (Redis-compatible), available for caching/queues
+- Node 26 (LTS), TypeScript 6, NestJS 12 (monorepo mode, CommonJS output)
+- PostgreSQL 18 (`pgvector/pgvector:0.8.2-pg18` image) + TypeORM 1.x (`synchronize: false`, migrations only)
+- Valkey 9 (Redis-compatible) via ioredis 6, for caching and BullMQ queues, with an
+  example worker service (see [Workers & queues](#workers--queues-bullmq))
 - Auth: JWT bearer guard verified against a remote JWKS endpoint — works with AWS
   Cognito, Auth0, or any OIDC-ish issuer
 - Swagger/OpenAPI docs at `/docs`
@@ -49,24 +50,29 @@ Then:
 ```
 src/                        # shared code, imported via the #src/* subpath
   auth/                     # JwtAuthGuard + @CurrentUser()
-  common/                   # exception filter, request-id middleware
+  common/                   # exception filter, request-id middleware, pagination/
   config/                   # env parsing (POSTGRES_CONFIG, AUTH_CONFIG, ...)
-  database/                 # TypeORM module
+  database/                 # TypeORM module, SnakeNamingStrategy
   entities/                 # ALL TypeORM entities (centralized)
-  health/                   # liveness/readiness — reusable across services
+  health/                   # /health + /ready, heartbeat/ (worker liveness)
   logger/                   # CustomLogger
+  queue/                    # BullMQ helpers + QueueWorker base class
+  task-events/              # example queue (constants + producer) — see below
   valkey/                   # ioredis client
 services/                   # one folder per long-running app (services/*, via #services/*)
   api/src/                  #   the HTTP API: main.ts, bootstrap.ts, app.module.ts
     tasks/                  #   example CRUD resource — see below
+  worker/src/               #   example BullMQ worker (no HTTP server)
 tasks/                      # one folder per short-lived script/cronjob
   db-migration/             #   forward-only migration runner, run before boot
+  healthcheck/              #   container health check for workers (heartbeat file)
 database/
   bootstrap/                # fresh-DB SQL (extensions, generate_ulid()) — not a migration
   migrations/                # forward-only migrations, applied by tasks/db-migration
 test/                        # e2e specs (jest-e2e.json)
-.github/workflows/ci.yml     # every PR: lint, type-check, build, unit + e2e tests
-.github/workflows/cd.yml     # every push to main: build + push the Docker image to ECR
+.github/workflows/ci.yml     # every PR (and before every deploy): lint, tsc, build, unit + e2e
+.github/workflows/cd.yml     # push to develop/main: CI → image to ECR → ECS rollout
+.github/scripts/             # deploy-ecs.sh + render-task-definition.jq, used by cd.yml
 ```
 
 **Adding a new service or cronjob**: always mirror `services/api` (for a new
@@ -105,10 +111,33 @@ example.
 
 `services/api/src/tasks/` + `src/entities/task.entity.ts` is a full example of the
 Controller → Service → Repository layering with DTOs, class-validator, Swagger
-decorators, and one guarded route. It exists to be copied for your first real
-resource — then deleted, along with its migration
-(`database/migrations/20260816120000-create-tasks.sql`) and specs, once you don't need
-it anymore.
+decorators, guarded mutations, a paginated list (`GET /tasks?page=&pageSize=`), and a
+background job: `create()` publishes `task-created` to the `task-events` queue, which
+`services/worker` consumes. It exists to be copied for your first real resource —
+then deleted, along with `src/task-events/`, `services/worker/src/task-events.worker.ts`,
+its migration (`database/migrations/20260816120000-create-tasks.sql`) and specs, once
+you don't need it anymore.
+
+### Pagination
+
+Every list endpoint takes `?page=1&pageSize=20` (`pageSize` max 100) via
+`PaginationQueryDto` and answers `{ items, total, page, pageSize, totalPages }`
+(`Page<T>`), both in `src/common/pagination/`:
+
+```ts
+@Get()
+findAll(@Query() query: PaginationQueryDto) { ... }
+
+const [items, total] = await repo.findAndCount({
+  order: { createdAt: 'DESC', id: 'DESC' }, // always end on a unique column
+  skip: query.skip,
+  take: query.take,
+});
+return toPage(items, total, query);
+```
+
+Extend `PaginationQueryDto` to add filters. Always order by a unique column last, or
+rows with equal sort keys can repeat or vanish between pages.
 
 ## Config & secrets
 
@@ -166,17 +195,25 @@ things worth knowing:
   (`{timestamp, level, pid, context, requestId, message}`) — turn it on wherever logs
   get shipped to an aggregator (CloudWatch Logs Insights, etc.); leave it off for
   readable local dev output. Default is off.
+- **`GET`/`POST /log-level`** changes the active levels at runtime without a redeploy
+  (optional `TTL` in seconds, max 1 day, after which it reverts to `nextLogLevel`). It
+  is protected by `JwtAuthGuard`, so it returns 401 until `AUTH_CONFIG` is set and a
+  valid bearer token is sent. The level lives in process memory — with several
+  replicas, each one must be switched separately.
 
 ## Health checks
 
 `HealthController` (`src/health/`) hand-rolls `/health` (liveness) and `/ready`
 (readiness) rather than using
 [`@nestjs/terminus`](https://docs.nestjs.com/recipes/terminus), Nest's official health
-module. `/ready` probes Postgres + Valkey in parallel, each racing a hard 1s per-check
-deadline (`CHECK_TIMEOUT_MS`): a dependency that rejects **or** hangs is reported
-`down`, so one stuck dependency can never hang the endpoint — `/ready` always answers
-in ~1s. It returns `{ status, checks: { database, valkey } }` with a per-dependency
-`up`/`down` breakdown, `200` when both are up and `503` ("degraded") otherwise. The
+module. `/ready` probes the Postgres writer, the Postgres reader (`readonlyHost`, via a
+`slave` query runner — the pool every repository SELECT uses) and Valkey in parallel,
+each racing a hard 1s per-check deadline (`CHECK_TIMEOUT_MS`): a dependency that
+rejects **or** hangs is reported `down`, so one stuck dependency can never hang the
+endpoint — `/ready` always answers in ~1s. It returns
+`{ status, checks: { database, databaseReader, valkey } }` with a per-dependency
+`up`/`down` breakdown, `200` when all are up and `503` ("degraded") otherwise. A dead
+read replica therefore shows up here instead of as failing reads. The
 breakdown is returned as a normal body (via `@Res({ passthrough: true })`), not a
 thrown exception, so the global `AllExceptionsFilter` can't flatten away `checks`.
 
@@ -188,6 +225,70 @@ datastore, an external API dependency, disk/memory thresholds) — that's the po
 where Terminus's indicators start paying for themselves over more hand-written
 try/catch blocks.
 
+**Workers have no HTTP server**, so their liveness is a heartbeat file instead — see
+[Workers & queues](#workers--queues-bullmq).
+
+## Workers & queues (BullMQ)
+
+Background work goes through BullMQ queues on Valkey. Every queue reuses the same
+pieces from `src/queue/` (the engagen/leadmap pattern), so a new queue is a few lines:
+
+- **`bullmq.ts`** — `producerConnection()` (API side: `enableOfflineQueue: false`, so
+  a Valkey outage fails an enqueue fast instead of hanging the request),
+  `workerConnection()` (`maxRetriesPerRequest: null`, required by BullMQ workers),
+  `jobOptions()` (exponential backoff, completed jobs dropped, failed jobs kept for N
+  seconds) and `withTimeout()` (bounds every enqueue).
+- **`queue-worker.ts`** — `QueueWorker<TData, TResult>`, the base class of every
+  consumer: extend it, `super(config, { queue, concurrency, jobTimeoutMs })`, implement
+  `process(job)`. It owns the `Worker` lifecycle (graceful close on shutdown),
+  retry-vs-final failure (`onGaveUp()` runs once, after the last attempt), a per-job
+  **watchdog** (a job past `jobTimeoutMs` exits the process so ECS restarts the task and
+  BullMQ hands the job out again) and `problem()` for the heartbeat.
+
+The example queue `task-events` shows the full shape:
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Queue name, job payload, retry policy | `src/task-events/task-events.constants.ts` | Shared by producer and consumer, so it lives in `src/` |
+| Producer | `src/task-events/task-events.queue.ts` | Job id = task id (idempotent); never throws — the DB write already committed |
+| Consumer | `services/worker/src/task-events.worker.ts` | Loads current state from the DB; must be safe to run twice |
+| Worker service | `services/worker/src/{main,worker.module}.ts` | Nest application context, no HTTP |
+
+Jobs carry ids only, never state or PII: the consumer reads the current row, so a job
+is never stale. Throw from `process()` to retry; throw BullMQ's `UnrecoverableError`
+to fail at once.
+
+**Liveness (heartbeat).** `HeartbeatService` (`src/health/heartbeat/`, registered with
+`heartbeatProviders(MyWorker, ...)`) writes a timestamp to `HEARTBEAT_PATH` (default
+`/tmp/heartbeat`) every `HEARTBEAT_INTERVAL_MS` (15s), **only while every worker's
+`problem()` is null** (running, Valkey connection `ready`). `tasks/healthcheck` is a
+separate tiny `node` process that exits 1 when the file is older than
+`HEARTBEAT_STALE_MS` (60s) or missing. Because it runs out of process, it also catches
+a hung event loop, which no in-process probe can report. Wire it as the container
+health check:
+
+```json
+"healthCheck": {
+  "command": ["CMD", "node", "dist/tasks/healthcheck/main"],
+  "interval": 30, "timeout": 10, "startPeriod": 30, "retries": 3
+}
+```
+
+(ECS ignores a Dockerfile `HEALTHCHECK`, and the image is shared with the API, so the
+check belongs in the worker's task definition — `docker-compose.yml` does the same for
+the local `worker` service.)
+
+**Running it.** One image, two commands: the API uses the default `CMD`; the worker
+overrides it with `node dist/services/worker/src/main` (ECS `command`). Locally:
+`npm run start:worker:dev`, or `docker compose --profile app up` for both.
+
+**Compatibility.** Verified with BullMQ 6 + ioredis 6 against Valkey 9.2 and 8.1, on
+both RESP2 and RESP3 (ioredis 6's default): plain, retried, delayed, scheduled
+(`upsertJobScheduler`) and flow jobs all pass. On AWS, BullMQ needs
+`maxmemory-policy noeviction` (custom parameter group), so use a **provisioned**
+ElastiCache for Valkey cluster — serverless doesn't allow it. Keep the local
+`valkey/valkey` image on the same major as your ElastiCache engine version.
+
 ## Testing
 
 ```bash
@@ -195,45 +296,105 @@ npm test          # unit specs (mocked repositories/deps, no DB needed)
 npm run test:e2e  # e2e specs (needs docker compose up -d + npm run db-migrate)
 ```
 
-`test/health.e2e-spec.ts` and `test/tasks.e2e-spec.ts` boot the real `AppModule`
-against a live Postgres/Valkey. The authenticated write path isn't exercised in e2e
-(it needs a real JWKS issuer) — `tasks.service.spec.ts` covers that logic as a unit
-test instead.
+The e2e specs run against a live Postgres/Valkey:
+
+- `health.e2e-spec.ts`: `/`, `/health`, `/ready`, request-id header.
+- `tasks.e2e-spec.ts`: public reads and pagination; mutations fail closed without a
+  valid token.
+- `tasks-crud.e2e-spec.ts`: full create → read → update → soft-delete round trip and
+  DTO validation, with `JwtAuthGuard` overridden (`overrideGuard`) — the real JWKS
+  verification is covered by the spec above.
+- `bootstrap.e2e-spec.ts`: helmet headers, gzip compression, and OpenAPI generation
+  from `configureApp()` — the cross-cutting setup most likely to drift on upgrades.
+- `log-level.e2e-spec.ts`: `/log-level` fails closed and validates its input.
+- `worker.e2e-spec.ts`: API + worker together — creating a task queues a job the
+  worker consumes, and the heartbeat is written while healthy and removed on shutdown.
+- `typeorm-cache.e2e-spec.ts`: TypeORM's Redis query cache on our ioredis major
+  (not an `AppModule` boot; talks to Postgres and Valkey directly).
+
+**Why the test scripts run `node --experimental-vm-modules …jest.js`:** since
+NestJS 12 the `@nestjs/*` packages are ESM-only. The app itself still compiles to
+CommonJS and loads them through Node's native `require(esm)`, but Jest only enables
+its equivalent when Node exposes `vm.SourceTextModule`, which needs that flag. Always
+run tests through `npm test` / `npm run test:e2e`, not a bare `npx jest`.
 
 ## CI / CD
 
-Two separate workflows, deliberately split:
+- **`.github/workflows/ci.yml`** — every PR, and reused by CD before every deploy
+  (`workflow_call`): `lint` → `type-check` → `build` → unit `test` → bootstrap SQL →
+  `db-migrate` → `test:e2e`, against real Postgres + Valkey service containers.
+- **`.github/workflows/cd.yml`** — every push to `develop` (→ `staging`) or `main`
+  (→ `production`):
+  1. runs CI — nothing reaches an environment untested;
+  2. assumes the deploy role via GitHub OIDC (no AWS keys anywhere);
+  3. reads the deploy config from SSM `/${ENVIRONMENT}/deploy`;
+  4. builds the image with `--build-arg GIT_SHA` (surfaced by `GET /`) and
+     `--build-arg ENVIRONMENT` (baked in as `NODE_ENV=staging|production`, which turns
+     on the Parameter Store fallback; an orchestrator-provided `NODE_ENV` still wins),
+     and pushes `:<repo>-<env>-<timestamp>` plus `:<repo>-<env>-latest`;
+  5. rolls every listed ECS service onto the immutable timestamp tag
+     (`.github/scripts/deploy-ecs.sh`): copies each service's current task definition
+     with the image swapped (only containers from this ECR repository; sidecars keep
+     theirs), registers a new revision, updates the service, waits for
+     `services-stable`, and **fails if a service ended up on any other revision** —
+     with the ECS deployment circuit breaker on, a failed rollout rolls back and is
+     reported as a failure instead of a silent success. Inactive services are skipped
+     with a notice, so you can list a service before it exists.
 
-- **`.github/workflows/ci.yml`** — runs on every PR: `lint` → `type-check` → `build` →
-  unit `test` → apply bootstrap SQL → `db-migrate` → `test:e2e`, against real Postgres +
-  Valkey service containers. No Docker image is built here — this workflow only gates
-  correctness.
-- **`.github/workflows/cd.yml`** — runs on every push to `main`/`develop`. Builds the
-  Docker image, embedding the commit SHA via `--build-arg GIT_SHA` (baked in as the
-  `GIT_SHA` env var, surfaced at runtime by `GET /`), and pushes it to AWS ECR tagged
-  `:<environment>-<timestamp>` (`production-...` from `main`, `staging-...` from
-  `develop`) and `:latest`. It does **not** re-run tests — CI already gated the PR that
-  got merged. It does not deploy anywhere; actual deployment (ECS, App Runner, etc.) is
-  project-specific and left as a follow-up once you know your target infra.
+**Nothing secret, and almost nothing else, is stored in GitHub.** Per GitHub
+Environment (`staging`, `production`), two plain *variables* — not secrets — are
+needed because they're required before AWS can be reached: `AWS_ROLE_ARN` and
+`AWS_REGION`. Everything else is one SSM parameter per environment, same JSON-blob
+convention as the app's config:
+
+```bash
+aws ssm put-parameter --name /staging/deploy --type String --value '{
+  "ecrRepository": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/my-api",
+  "cluster": "StagingCluster",
+  "services": ["my-api-service", "my-api-worker-service"]
+}'
+```
+
+Omit `services` (or leave it empty) to only build and push the image.
+
+**Migrations** still run when the API container starts (Dockerfile `CMD`:
+`db-migration && api`), so they must be **expand-only** — the old code keeps running
+during a rollout (add columns/tables; drop only in a later release once nothing uses
+them). The worker overrides `CMD` and never migrates. *Possible improvement:* run
+`tasks/db-migration` once per deploy as a one-off ECS task (`aws ecs run-task` with the
+new image, before `deploy-ecs.sh`), so N API replicas don't each attempt it and a
+failed migration blocks the rollout. It needs the task's subnets/security groups,
+which would go in `/${ENVIRONMENT}/deploy` too.
 
 **Both workflows run on `ubuntu-24.04-arm` (ARM64) GitHub-hosted runners.** This means
 the CD-built Docker image is a native **arm64** image — `docker build` isn't
-cross-compiling, it's compiling for the runner's own architecture, and `node:24-alpine`
+cross-compiling, it's compiling for the runner's own architecture, and `node:26-alpine`
 resolves to its arm64 variant automatically. Whatever runs this image (ECS task
 definition, EC2 instance, Fargate service, App Runner, etc.) **must be configured for
 ARM64/Graviton**, or the container will fail to start with an `exec format error`. If
 you need an x86_64 image instead, either change `runs-on` to `ubuntu-latest` in both
 workflows, or build multi-arch with `docker buildx build --platform linux/amd64,linux/arm64`.
 
-**CD prerequisites** (configure once per real project, not needed to run CI/tests
-locally):
+**CD prerequisites** (once per project; not needed for CI or local work):
 
-- An ECR repository already created in your AWS account.
-- An IAM role with an OIDC trust policy for `token.actions.githubusercontent.com`
-  (scoped to this repo) and push permissions on that ECR repository — no long-lived
-  AWS keys are stored in GitHub.
-- Repo secrets/variables: `AWS_ROLE_ARN` (secret), `AWS_REGION` (variable),
-  `ECR_REPOSITORY` (variable, the repository name).
+- An ECR repository, an ECS cluster and its services (API + worker), each service with
+  the **deployment circuit breaker with rollback** enabled.
+- The `/${ENVIRONMENT}/deploy` parameter above, and `AWS_ROLE_ARN` + `AWS_REGION` as
+  variables of the matching GitHub Environment.
+- A deploy role trusting GitHub's OIDC provider (`token.actions.githubusercontent.com`,
+  audience `sts.amazonaws.com`) **only for this repo and environment** — subject
+  `repo:<owner>/<repo>:environment:<staging|production>`. Since the workflow only sets
+  `environment: production` on `main`, nothing else can assume the production role,
+  even on GitHub's free plan without branch protection. It needs:
+  - `ssm:GetParameter` on `parameter/<env>/deploy` (+ `kms:Decrypt` via SSM if it's a
+    SecureString);
+  - ECR push: `ecr:GetAuthorizationToken` (`*`), and `ecr:BatchCheckLayerAvailability`,
+    `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`,
+    `ecr:PutImage`, `ecr:BatchGetImage` on the repository;
+  - ECS: `ecs:DescribeServices`, `ecs:UpdateService` on the services,
+    `ecs:DescribeTaskDefinition`, `ecs:RegisterTaskDefinition` (`*`);
+  - `iam:PassRole` on the services' task and execution roles (condition
+    `iam:PassedToService: ecs-tasks.amazonaws.com`).
 
 `.github/dependabot.yml` opens weekly PRs for npm, GitHub Actions, and Docker base
 image updates (`@nestjs/*` and `@types/*` grouped into single PRs to cut down on
@@ -398,14 +559,20 @@ For details, see `src/config/secret-config.ts` and `tasks/db-migration/db-config
    pattern for your real resources.
 5. Configure `AUTH_CONFIG` for your actual issuer, or delete `src/auth/` if the
    project doesn't need auth.
-6. Set up the CD prerequisites above (ECR repo, OIDC role, secrets/vars) once you know
-   the target AWS account — or delete `.github/workflows/cd.yml` if this project won't
-   deploy from GitHub Actions. Confirm your deploy target runs on ARM64/Graviton
+6. Set up the CD prerequisites above (ECR repo, ECS services, OIDC role,
+   `/${ENVIRONMENT}/deploy`, the two Environment variables) once you know the target
+   AWS account — or delete `.github/workflows/cd.yml` if this project won't deploy
+   from GitHub Actions. Delete `services/worker` (and its `nest-cli.json`/`build`
+   entries) if the project has no background work. Confirm your deploy target runs on ARM64/Graviton
    (default here) — switch both workflows off `ubuntu-24.04-arm` first if it doesn't.
 7. Update this README and `AGENTS.md`'s "What this is" section to describe the actual
    project.
 
 ## Code quality skills
+
+All code in this repo — written by people or agents — follows SOLID, Clean Code and
+YAGNI, and every change ships with tests so later changes can't silently regress it.
+The concrete rules are in `AGENTS.md` ("How code is written here").
 
 `.claude/skills/` includes a Clean Code pack (`boy-scout` + `clean-comments`/
 `clean-functions`/`clean-general`/`clean-names`/`clean-tests`), Jest best practices
@@ -415,12 +582,21 @@ reviewing code in this repo.
 
 ## Known issues
 
-`npm audit` reports 2 high-severity findings, both the same root cause: `js-yaml`
-(pulled in transitively by `@nestjs/swagger` for an OpenAPI YAML export feature this
-template never calls — `SwaggerModule.setup()` only serves the JSON spec). No release
-of `@nestjs/swagger` currently resolves to a clean `js-yaml` — `npm audit fix --force`
-just swaps between two vulnerable ranges. Real-world risk is low (no code path here
-parses untrusted YAML), but Dependabot will open a PR the moment an upstream fix lands.
+- **TypeScript 7 is not adopted yet.** `ts-jest`, `typescript-eslint` and
+  `@nestjs/swagger` all declare `typescript < 7` as a peer. Stay on 6.x until their
+  peer ranges accept 7 (Dependabot is configured to ignore TS majors until then).
+- **`typeorm` ↔ `ioredis` peer override.** `typeorm@1.x` lists `ioredis ^5` as an
+  *optional* peer (only used by TypeORM's Redis query-result cache).
+  `package.json`'s `overrides.typeorm.ioredis = "$ioredis"` makes it use our ioredis 6.
+  The cache is **verified working** on ioredis 6 by `test/typeorm-cache.e2e-spec.ts`
+  (write → hit → invalidation against real Valkey). Enable it with TypeORM's
+  `cache: { type: 'ioredis', options: { host, port, tls, db: 1 } }` — always on a
+  **separate logical DB** (`db: 1`), because `queryResultCache.clear()` runs `FLUSHDB`
+  and would wipe BullMQ queues and app keys in DB 0. Drop the override once TypeORM
+  widens its peer range.
+- **`npm audit`**: production dependencies are clean (`npm audit --omit=dev`). The
+  remaining moderate findings are dev-only (`glob`/`minimatch` deep inside Jest's
+  coverage tooling) with no upstream fix yet — they never ship in the Docker image.
 
 ## Licensing
 

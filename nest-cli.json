@@ -26,6 +26,24 @@
       "compilerOptions": {
         "tsConfigPath": "tasks/db-migration/tsconfig.json"
       }
+    },
+    "worker": {
+      "type": "application",
+      "root": "services/worker",
+      "entryFile": "main",
+      "sourceRoot": "services/worker/src",
+      "compilerOptions": {
+        "tsConfigPath": "tsconfig.build.json"
+      }
+    },
+    "healthcheck": {
+      "type": "application",
+      "root": "tasks/healthcheck",
+      "entryFile": "main",
+      "sourceRoot": "tasks/healthcheck",
+      "compilerOptions": {
+        "tsConfigPath": "tasks/healthcheck/tsconfig.json"
+      }
     }
   }
 }

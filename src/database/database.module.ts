@@ -1,8 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TypeOrmModule, type TypeOrmModuleOptions } from '@nestjs/typeorm';
-import { SnakeNamingStrategy } from 'typeorm-naming-strategies';
 import type { PostgresConfig } from '#src/config/configuration.js';
+import { SnakeNamingStrategy } from './snake-naming.strategy.js';
 
 // RDS requires TLS but its default cert chain isn't in Node's trust store, so
 // ssl:true needs rejectUnauthorized:false (mirrors tasks/db-migration's db-config.ts,

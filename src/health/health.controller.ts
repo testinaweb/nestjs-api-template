@@ -73,20 +73,35 @@ export class HealthController {
     // Every check races the same 1s deadline and runs in parallel, so /ready always
     // answers in ~1s and the `checks` map says exactly which dependency is down. The
     // Valkey ping also treats a non-PONG reply as down.
-    const [database, valkey] = await Promise.all([
+    const [database, databaseReader, valkey] = await Promise.all([
       checkWithTimeout(() => this.dataSource.query('SELECT 1')),
+      checkWithTimeout(() => this.pingReader()),
       checkWithTimeout(async () => {
         const pong = await this.valkey.ping();
         if (pong !== 'PONG')
           throw new Error(`unexpected ping reply: ${String(pong)}`);
       }),
     ]);
-    const checks = { database, valkey };
+    const checks = { database, databaseReader, valkey };
     const ok = Object.values(checks).every((s) => s === 'up');
     // Return the breakdown as a normal body (not a thrown exception) so the global
     // AllExceptionsFilter — which flattens every error to {statusCode,error,message} —
     // can't discard `checks`. The 503 status still signals "degraded" to the LB.
     res.status(ok ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE);
     return { status: ok ? 'ok' : 'degraded', checks };
+  }
+
+  /**
+   * `dataSource.query` always runs on the writer; SELECTs from repositories run on the
+   * reader pool (`readonlyHost`). Ping it explicitly so a dead replica shows up here
+   * instead of as failing reads. Same instance as the writer until a replica exists.
+   */
+  private async pingReader(): Promise<void> {
+    const runner = this.dataSource.createQueryRunner('slave');
+    try {
+      await runner.query('SELECT 1');
+    } finally {
+      await runner.release();
+    }
   }
 }
